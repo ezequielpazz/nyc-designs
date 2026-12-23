@@ -175,6 +175,19 @@ async function decrementStock(productId, quantity) {
   }
 }
 
+/**
+ * Suma un uso al cupón del pedido (si lo hubo). Nunca frena el pedido.
+ */
+async function registerCouponUse(coupon) {
+  if (!coupon || !coupon.id) return;
+  try {
+    await getDb().collection('cupones').doc(String(coupon.id))
+      .update({ uses: admin.firestore.FieldValue.increment(1) });
+  } catch (err) {
+    console.error('registerCouponUse failed:', err.message);
+  }
+}
+
 async function saveOrderToFirestore(orderData) {
   const now = new Date();
   const customer = {
@@ -204,6 +217,13 @@ async function saveOrderToFirestore(orderData) {
     created_at: now,
     createdAt: now
   };
+
+  if (orderData.coupon && orderData.coupon.code) {
+    doc.coupon = {
+      code: String(orderData.coupon.code),
+      discount: Number(orderData.coupon.discount) || 0
+    };
+  }
 
   if (orderData.postal_code) doc.postal_code = String(orderData.postal_code);
 
@@ -338,10 +358,12 @@ async function processApprovedPayment(paymentData) {
     postal_code: extra.postal_code || '',
     address: extra.address || null,
     packages: Array.isArray(extra.packages) ? extra.packages : null,
+    coupon: extra.coupon || null,
     external_reference: paymentData.external_reference || ''
   };
 
   const saved = await saveOrderToFirestore(orderData);
+  await registerCouponUse(orderData.coupon);
 
   // Decrement stock for purchased items
   for (const item of orderData.items) {
@@ -466,10 +488,12 @@ async function processCheckoutOrder({ paymentId, checkout, paymentData }) {
     postal_code: checkout.postal_code || '',
     address: checkout.address || null,
     packages: Array.isArray(checkout.packages) ? checkout.packages : null,
+    coupon: checkout.coupon || null,
     external_reference: checkout.external_reference || ''
   };
 
   const saved = await saveOrderToFirestore(orderData);
+  await registerCouponUse(orderData.coupon);
 
   for (const item of orderData.items) {
     if (item.product_id) await decrementStock(item.product_id, item.quantity);

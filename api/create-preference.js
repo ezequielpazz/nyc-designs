@@ -8,24 +8,19 @@ const client = new mercadopago.MercadoPagoConfig({
 
 const preference = new mercadopago.Preference(client);
 
-const FIREBASE_PROJECT = 'nyc-designs';
-const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY;
+const rules = require('./_lib/checkoutRules');
+const { CheckoutError } = rules;
 
-// Fetch real product price from Firestore.
-// mask.fieldPaths=precio: trae solo el precio. Sin eso se bajaba el producto
-// entero (con las fotos adentro, cerca de 1 MB) por cada ítem del carrito.
-async function getProductPrice(productId) {
-  if (!FIREBASE_API_KEY || !productId || productId === 'shipping') return null;
-
-  const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT}/databases/(default)/documents/productos/${encodeURIComponent(productId)}?mask.fieldPaths=precio&key=${FIREBASE_API_KEY}`;
-  const resp = await fetch(url);
-  if (!resp.ok) return null;
-
-  const doc = await resp.json();
-  const price = doc.fields?.precio;
-  if (!price) return null;
-
-  return parseFloat(price.doubleValue ?? price.integerValue ?? price.stringValue);
+/**
+ * Busca un cupón activo por código. Devuelve { id, ...datos } o null.
+ */
+async function findCoupon(code) {
+  const snap = await getDb().collection('cupones')
+    .where('code', '==', code)
+    .limit(1)
+    .get();
+  if (snap.empty) return null;
+  return { id: snap.docs[0].id, ...snap.docs[0].data() };
 }
 
 const ALLOWED_ORIGINS = [
@@ -84,14 +79,19 @@ module.exports = async (req, res) => {
   }
 
   try {
-    const { items, payer, external_reference, checkout_data } = req.body;
+    const { items, payer, external_reference, checkout_data, coupon_code } = req.body;
 
     if (!items || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'Items inválidos' });
     }
 
-    // Validate and build items with server-side price verification
-    const validatedItems = [];
+    // ---- Productos: precio, existencia y stock se validan en el servidor ----
+    let productItems = [];
+    let shippingClientPrice = null;
+    const infoById = new Map();   // una sola consulta por producto
+    const unitsById = new Map();
+    const packages = [];
+    let allVirtual = true;
 
     for (const item of items) {
       const qty = Number(item.quantity);
@@ -99,52 +99,93 @@ module.exports = async (req, res) => {
         return res.status(400).json({ error: `Cantidad inválida para: ${item.title}` });
       }
 
-      // Shipping is a special item - validate but don't look up in Firebase
+      // El envío es un renglón especial: se valida más abajo contra la cotización.
       if (item.id === 'shipping') {
-        const shippingPrice = Number(item.unit_price);
-        if (!shippingPrice || shippingPrice <= 0 || shippingPrice > 50000) {
-          return res.status(400).json({ error: 'Costo de envío inválido' });
-        }
-        validatedItems.push({
-          id: 'shipping',
-          title: 'Envío a domicilio',
-          quantity: 1,
-          unit_price: shippingPrice,
-          currency_id: 'ARS'
-        });
+        shippingClientPrice = Number(item.unit_price);
         continue;
       }
 
-      // For real products: get price from Firebase (source of truth)
-      const realPrice = await getProductPrice(item.id);
+      const id = String(item.id || '');
+      if (!infoById.has(id)) infoById.set(id, await rules.fetchProductInfo(id));
+      const info = infoById.get(id);
+      const title = String(item.title || 'Producto').substring(0, 256);
 
-      if (realPrice === null) {
-        // Fallback: if can't verify (no API key, product not found), use client price with validation
-        const clientPrice = Number(item.unit_price);
-        if (!clientPrice || clientPrice <= 0 || clientPrice > 1000000) {
-          return res.status(400).json({ error: `Precio inválido para: ${item.title}` });
+      // El producto ya no existe (carrito viejo) o el id fue inventado.
+      if (info && info.found === false) {
+        return res.status(400).json({ error: `"${title}" ya no está disponible. Quitalo del carrito para continuar.` });
+      }
+
+      let unitPrice;
+      if (info === null) {
+        // No se pudo consultar Firestore: se usa el precio del navegador, con tope.
+        unitPrice = Number(item.unit_price);
+        if (!unitPrice || unitPrice <= 0 || unitPrice > 1000000) {
+          return res.status(400).json({ error: `Precio inválido para: ${title}` });
         }
-        validatedItems.push({
-          id: String(item.id),
-          title: String(item.title || 'Producto').substring(0, 256),
-          quantity: qty,
-          unit_price: clientPrice,
-          currency_id: 'ARS'
-        });
+        allVirtual = false;
       } else {
-        // Use the real price from Firebase, ignore client price
-        if (realPrice <= 0 || realPrice > 1000000) {
-          return res.status(400).json({ error: `Precio inválido en base de datos para: ${item.title}` });
+        unitPrice = info.precio;
+        if (!unitPrice || unitPrice <= 0 || unitPrice > 1000000) {
+          return res.status(400).json({ error: `Precio inválido en base de datos para: ${title}` });
         }
-        validatedItems.push({
-          id: String(item.id),
-          title: String(item.title || 'Producto').substring(0, 256),
-          quantity: qty,
-          unit_price: realPrice,
-          currency_id: 'ARS'
+        unitsById.set(id, (unitsById.get(id) || 0) + qty);
+        const disponibles = rules.availableUnits(info.stock);
+        if (unitsById.get(id) > disponibles) {
+          return res.status(400).json({
+            error: disponibles === 0
+              ? `"${title}" está sin stock. Quitalo del carrito para continuar.`
+              : `De "${title}" quedan ${disponibles} unidad(es). Ajustá el carrito para continuar.`
+          });
+        }
+        if (info.tipo !== 'virtual') allVirtual = false;
+      }
+
+      for (let i = 0; i < qty; i++) packages.push(rules.packageForProduct(info));
+      productItems.push({ id, title, quantity: qty, unit_price: unitPrice, currency_id: 'ARS' });
+    }
+
+    if (productItems.length === 0) {
+      return res.status(400).json({ error: 'Items inválidos' });
+    }
+
+    // ---- Envío: el costo se contrasta con la cotización del servidor ----
+    const wantsDelivery = checkout_data && checkout_data.shipping_type === 'delivery';
+    let shippingItem = null;
+    if (shippingClientPrice !== null || (wantsDelivery && !allVirtual)) {
+      if (!shippingClientPrice || shippingClientPrice <= 0 || shippingClientPrice > 50000) {
+        return res.status(400).json({ error: 'Calculá el costo de envío con tu código postal antes de pagar.' });
+      }
+      const expected = await rules.expectedShipping(checkout_data && checkout_data.postal_code, packages);
+      if (!expected) {
+        return res.status(400).json({ error: 'Revisá el código postal del envío y volvé a calcularlo.' });
+      }
+      if (!rules.shippingPriceOk(shippingClientPrice, expected.price)) {
+        return res.status(409).json({
+          error: `El costo de envío se actualizó a $${Math.round(expected.price).toLocaleString('es-AR')}. Volvé a calcularlo para continuar.`,
+          shipping_price: expected.price
         });
       }
+      shippingItem = { id: 'shipping', title: 'Envío a domicilio', quantity: 1, unit_price: shippingClientPrice, currency_id: 'ARS' };
     }
+
+    // ---- Cupón: se valida y se aplica acá, no en el navegador ----
+    let couponApplied = null;
+    const couponCode = String(coupon_code || '').trim().toUpperCase().substring(0, 40);
+    if (couponCode) {
+      let coupon;
+      try {
+        coupon = await findCoupon(couponCode);
+      } catch (couponErr) {
+        console.error('coupon lookup failed:', couponErr.message);
+        return res.status(400).json({ error: 'No pudimos validar el cupón. Probá de nuevo en un momento o quitá el cupón.' });
+      }
+      const subtotal = productItems.reduce((s, it) => s + it.unit_price * it.quantity, 0);
+      const discount = rules.computeCoupon(coupon, subtotal);
+      productItems = rules.applyDiscount(productItems, discount);
+      couponApplied = { id: coupon.id, code: couponCode, discount };
+    }
+
+    const validatedItems = shippingItem ? [...productItems, shippingItem] : productItems;
 
     // ---- Checkout data → metadata (NO external_reference) ----
     // external_reference tiene un límite de 256 caracteres en MercadoPago.
@@ -158,6 +199,10 @@ module.exports = async (req, res) => {
     if (!checkoutMeta && external_reference) {
       // Compatibilidad con el front viejo, que mandaba el JSON embebido.
       try { checkoutMeta = JSON.parse(external_reference); } catch (_) { checkoutMeta = null; }
+    }
+
+    if (couponApplied) {
+      checkoutMeta = { ...(checkoutMeta || {}), coupon: couponApplied };
     }
 
     // Referencia corta y segura (siempre bajo el límite de MP).
@@ -208,6 +253,7 @@ module.exports = async (req, res) => {
         postal_code: checkoutMeta?.postal_code || '',
         address: checkoutMeta?.address || null,
         packages: Array.isArray(checkoutMeta?.packages) ? checkoutMeta.packages : null,
+        coupon: couponApplied,
         created_at: admin.firestore.FieldValue.serverTimestamp()
       });
     } catch (persistErr) {
@@ -221,6 +267,9 @@ module.exports = async (req, res) => {
     });
 
   } catch (error) {
+    if (error instanceof CheckoutError) {
+      return res.status(error.status).json({ error: error.message, ...error.extra });
+    }
     console.error('Error creating preference:', error);
     return res.status(500).json({
       error: 'Error al crear preferencia de pago',

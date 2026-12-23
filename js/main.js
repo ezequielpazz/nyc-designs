@@ -778,6 +778,7 @@ function armarMensajeCarritoWhatsApp({ name, zone, phone }) {
   Object.values(grouped).forEach(g => {
     msg += `• ${g.name} — $${g.price.toLocaleString('es-AR')} x${g.qty}\n`;
   });
+  if (appliedCoupon?.code) msg += `\n🎟️ Cupón: ${appliedCoupon.code}`;
   msg += `\n💰 Total aprox: $${Number(total).toLocaleString('es-AR')}\n`;
   msg += `\n📦 Entrega: ${shippingType === 'delivery' ? 'Envío a domicilio' : 'Retiro en Acassuso 5268, CABA'}\n`;
   if (shippingType === 'delivery') {
@@ -1277,8 +1278,12 @@ async function applyCoupon() {
     
     // Check expiry
     if (coupon.expiry) {
-      const expiryDate = coupon.expiry instanceof Date ? coupon.expiry : new Date(coupon.expiry);
-      if (expiryDate < new Date()) {
+      // Firestore devuelve un Timestamp (tiene toDate). Con new Date(Timestamp)
+      // la fecha quedaba inválida y el cupón no vencía nunca.
+      const expiryDate = typeof coupon.expiry.toDate === 'function'
+        ? coupon.expiry.toDate()
+        : new Date(coupon.expiry);
+      if (!Number.isNaN(expiryDate.getTime()) && expiryDate < new Date()) {
         message.textContent = 'Este cupón ha expirado';
         message.className = 'coupon-message error';
         return;
@@ -1346,6 +1351,7 @@ function calculateCartTotal() {
     } else {
       discount = appliedCoupon.value;
     }
+    discount = Math.min(Math.max(0, Number(discount) || 0), subtotal);
   }
 
   return {
@@ -2760,6 +2766,18 @@ async function processPayment() {
     const { total } = calculateCartTotal();
     const shippingType = document.querySelector('input[name="shipping"]:checked')?.value || 'pickup';
 
+    // Envío a domicilio de productos físicos: sin costo calculado no se paga
+    // (antes se podía pagar con envío elegido y $0 de envío).
+    const hayFisicos = cart.some(line => {
+      const p = (allProducts || []).find(x => x.id === line.id);
+      return !p || p.kind !== 'virtual';
+    });
+    if (shippingType === 'delivery' && hayFisicos && !(shippingCost > 0)) {
+      showToast('Calculá el costo de envío con tu código postal antes de pagar', 'error');
+      if (payBtn) { payBtn.disabled = false; payBtn.classList.remove('loading'); }
+      return;
+    }
+
     // Datos del checkout que el webhook necesita después del pago.
     // Van como objeto en `checkout_data` → el backend los manda en el campo
     // `metadata` de la preferencia. NO se meten en external_reference porque
@@ -2788,9 +2806,20 @@ async function processPayment() {
       body: JSON.stringify({
         items,
         payer: { name: name || 'Cliente', email, phone },
-        checkout_data
+        checkout_data,
+        // El servidor valida el cupón y aplica el descuento en MercadoPago.
+        coupon_code: appliedCoupon?.code || ''
       })
     });
+
+    // 400 / 409: el servidor explica qué corregir (stock, envío, cupón).
+    // Se le muestra ese mensaje al cliente en vez de un error genérico.
+    if (response.status === 400 || response.status === 409) {
+      const problema = await response.json().catch(() => ({}));
+      showToast(problema.error || 'Revisá tu carrito e intentá de nuevo.', 'error');
+      if (payBtn) { payBtn.disabled = false; payBtn.classList.remove('loading'); }
+      return;
+    }
 
     if (!response.ok) {
       throw new Error(`Error del servidor: ${response.status}`);
