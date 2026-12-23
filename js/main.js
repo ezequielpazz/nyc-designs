@@ -265,7 +265,8 @@ async function loadProductsFromFirebase() {
       // Transformar datos de Firebase al formato esperado
       products.push({
         id: doc.id,
-        name: data.nombre,
+        // Un producto a medio cargar (sin nombre o sin precio) no debe romper todo el catálogo
+        name: String(data.nombre || 'Producto'),
         // Virtual delivery flag: 'virtual' products skip shipping and are sent
         // by download link / WhatsApp after payment.
         kind: data.tipo === 'virtual' ? 'virtual' : 'fisico',
@@ -276,15 +277,15 @@ async function loadProductsFromFirebase() {
         // Product type: groups products within a category (e.g. Polaroids vs
         // Kodak inside fotos-recuerdos). Falls back to name heuristic.
         productType: data.productType || data.subtipo || extractProductTypeFromName(data.nombre) || '',
-        price: data.precio,
-        old_price: data.precio_anterior || 0,
+        price: Number(data.precio) || 0,
+        old_price: Number(data.precio_anterior) || 0,
         category: data.categoria,
         description: data.descripcion,
         images: data.imagenes || [data.imagen].filter(Boolean),
         image1: (data.imagenes && data.imagenes[0]) || data.imagen,
         stock: data.stock,
         featured: data.destacado,
-        badges: data.badges || [],
+        badges: Array.isArray(data.badges) ? data.badges : [],
         order: data.orden || 999,
         visible: data.visible,
         material: data.material || '',
@@ -660,10 +661,12 @@ function addToCart(id, name, price) {
       return;
     }
     // Check quantity in cart vs available stock
-    if (stock !== 'ilimitado' && typeof stock === 'number' && stock > 0) {
+    // El stock llega como número (después de una venta) o como texto ("2", desde el admin)
+    const stockNum = stock === 'ilimitado' ? NaN : Number(stock);
+    if (Number.isFinite(stockNum) && stockNum > 0) {
       const inCart = cart.filter(item => item.id === id).length;
-      if (inCart >= stock) {
-        showToast(`Solo hay ${stock} unidades disponibles`, 'error');
+      if (inCart >= stockNum) {
+        showToast(`Solo hay ${stockNum} unidades disponibles`, 'error');
         return;
       }
     }
@@ -2377,6 +2380,7 @@ chatInput?.addEventListener('keypress', (e) => {
 });
 
 // Exit popup removed (BIENVENIDO10 coupon retired by the client)
+function showExitPopup() { /* no-op kept for legacy onclick handlers */ }
 function closeExitPopup() { /* no-op kept for legacy onclick handlers */ }
 
 // ========== CONTADOR ANIMADO ==========

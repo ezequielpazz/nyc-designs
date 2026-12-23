@@ -11,11 +11,13 @@ const preference = new mercadopago.Preference(client);
 const FIREBASE_PROJECT = 'nyc-designs';
 const FIREBASE_API_KEY = process.env.FIREBASE_API_KEY;
 
-// Fetch real product price from Firestore
+// Fetch real product price from Firestore.
+// mask.fieldPaths=precio: trae solo el precio. Sin eso se bajaba el producto
+// entero (con las fotos adentro, cerca de 1 MB) por cada ítem del carrito.
 async function getProductPrice(productId) {
   if (!FIREBASE_API_KEY || !productId || productId === 'shipping') return null;
 
-  const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT}/databases/(default)/documents/productos/${productId}?key=${FIREBASE_API_KEY}`;
+  const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT}/databases/(default)/documents/productos/${encodeURIComponent(productId)}?mask.fieldPaths=precio&key=${FIREBASE_API_KEY}`;
   const resp = await fetch(url);
   if (!resp.ok) return null;
 

@@ -376,6 +376,7 @@ async function loadProducts() {
         updateDashboard();
         renderProductsGrid();
         updateFilterTabs();
+        updateHeavyPhotosBanner();
         
     } catch (error) {
         console.error('❌ Error cargando productos:', error);
@@ -597,10 +598,24 @@ async function saveProduct() {
             return false;
         }
         
+        if (pendingImageUploads > 0) {
+            showToast('Esperá a que terminen de subir las fotos', 'info');
+            return false;
+        }
+
         showLoading(true);
         
         // Filter out nulls but keep order
         const cleanImages = (productFormData.imagenes || []).filter(img => img != null);
+
+        // Fotos viejas guardadas como base64: se pasan a Cloudinary al guardar.
+        // Si la subida falla, se deja la foto como estaba (no se pierde).
+        for (let i = 0; i < cleanImages.length; i++) {
+            if (esFotoPesada(cleanImages[i])) {
+                const url = await uploadImage(cleanImages[i]);
+                if (url) cleanImages[i] = url;
+            }
+        }
 
         const data = {
             nombre: productFormData.nombre,
@@ -689,7 +704,7 @@ async function uploadImage(file) {
         const MAX_SIZE = 2 * 1024 * 1024;
         let fileToUpload = file;
         
-        if (file.size > MAX_SIZE) {
+        if (typeof file !== 'string' && file.size > MAX_SIZE) {
             fileToUpload = await compressImage(file);
         }
         
@@ -815,13 +830,22 @@ function openEditModal(productId) {
         visible: product.visible !== false,
         destacado: product.destacado || false,
         badges: product.badges || [],
-        imagenes: product.imagenes || [product.imagen || null, null, null, null, null],
+        // Copia: quitar una foto y cancelar no debe tocar el producto en memoria
+        imagenes: (Array.isArray(product.imagenes) && product.imagenes.length)
+            ? [...product.imagenes]
+            : [product.imagen || null, null, null, null, null],
+        // Sin estos tres, al editar se guardaban vacíos y se perdían
+        material: product.material || '',
+        medidas: product.medidas || '',
+        cuidados: product.cuidados || '',
         peso:  product.peso  ?? null,
         largo: product.largo ?? null,
         ancho: product.ancho ?? null,
         alto:  product.alto  ?? null
     };
     
+    // Limpia lo que quedó del producto abierto antes (fotos, etiquetas, etc.)
+    resetWizardForm();
     populateWizardForm();
     showWizardStep(1);
     
@@ -858,6 +882,12 @@ function resetWizardForm() {
     document.getElementById('productPrecio').value = '';
     document.getElementById('productPrecioAnterior').value = '';
     document.getElementById('productStock').value = '';
+    // Campos que antes no se limpiaban y pasaban de un producto al siguiente
+    ['productMaterial', 'productMedidas', 'productCuidados',
+     'productPeso', 'productLargo', 'productAncho', 'productAlto'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+    });
     // Reset all image slots
     document.querySelectorAll('.image-slot-input').forEach(input => input.value = '');
     document.querySelectorAll('.image-slot-preview').forEach(preview => preview.style.display = 'none');
@@ -1040,6 +1070,14 @@ function validateWizardStep(step) {
         }
         case 3: {
             const categoria = document.querySelector('input[name="categoria"]:checked');
+            const stockType = document.querySelector('input[name="stockType"]:checked')?.value;
+            if (stockType === 'limitado') {
+                const raw = document.getElementById('productStock').value.trim();
+                if (!/^\d+$/.test(raw)) {
+                    showToast('Poné cuántas unidades hay en stock (un número, 0 si no hay)', 'error');
+                    return false;
+                }
+            }
             return !!categoria;
         }
         default:
@@ -1076,7 +1114,7 @@ function saveWizardStepData(step) {
         }
         case 3:
             const stockType = document.querySelector('input[name="stockType"]:checked').value;
-            productFormData.stock = stockType === 'ilimitado' ? 'ilimitado' : document.getElementById('productStock').value;
+            productFormData.stock = stockType === 'ilimitado' ? 'ilimitado' : document.getElementById('productStock').value.trim();
             const categoria = document.querySelector('input[name="categoria"]:checked');
             if (categoria) productFormData.categoria = categoria.value;
             break;
@@ -1131,10 +1169,100 @@ function handleSlotImageSelect(index, file) {
         preview.querySelector('img').src = e.target.result;
         preview.style.display = 'block';
         dropzone.style.display = 'none';
-        productFormData.imagenes[index] = e.target.result;
-        updatePreview();
+        // Solo vista previa. Lo que se guarda en el producto es el enlace de
+        // Cloudinary (lo pone subirFotoASlot cuando la subida termina bien).
+        // Guardar acá el base64 dejaba la foto DENTRO de Firestore.
     };
     reader.readAsDataURL(file);
+}
+
+// Sube la foto de una casilla y deja el enlace en el producto. Si la subida
+// falla, la casilla se vacía: nunca queda una foto "a medias".
+let pendingImageUploads = 0;
+async function subirFotoASlot(idx, file) {
+    const anterior = productFormData.imagenes[idx] || null;
+    handleSlotImageSelect(idx, file);
+    pendingImageUploads++;
+    try {
+        const url = await uploadImage(file);
+        if (url) {
+            productFormData.imagenes[idx] = url;
+            updatePreview();
+            showToast('Imagen subida', 'success');
+        } else if (anterior) {
+            // Falló la subida: vuelve a mostrarse la foto que ya tenía
+            const img = document.querySelector(`.image-slot[data-index="${idx}"] .image-slot-preview img`);
+            if (img) img.src = anterior;
+        } else {
+            removeSlotImage(idx);
+        }
+    } finally {
+        pendingImageUploads--;
+    }
+}
+
+// ¿Es una foto guardada como texto (base64) en vez de un enlace?
+function esFotoPesada(img) {
+    return typeof img === 'string' && img.startsWith('data:');
+}
+
+function productosConFotosPesadas() {
+    return allProducts.filter(p =>
+        esFotoPesada(p.imagen) || (Array.isArray(p.imagenes) && p.imagenes.some(esFotoPesada)));
+}
+
+function updateHeavyPhotosBanner() {
+    const banner = document.getElementById('heavyPhotosBanner');
+    if (!banner) return;
+    const n = productosConFotosPesadas().length;
+    banner.style.display = n > 0 ? 'flex' : 'none';
+    const txt = document.getElementById('heavyPhotosText');
+    if (txt) txt.textContent = `Hay ${n} producto${n === 1 ? '' : 's'} con fotos guardadas en formato pesado. Hacen lenta la tienda y pueden impedir guardar cambios.`;
+}
+
+// Pasa a Cloudinary las fotos que quedaron guardadas como base64 dentro de
+// Firestore. Solo cambia los campos imagen / imagenes de cada producto.
+// Si una foto no se puede subir, ese producto queda como estaba.
+async function optimizarFotosGuardadas() {
+    const pendientes = productosConFotosPesadas();
+    if (!pendientes.length) { showToast('No hay fotos para optimizar', 'info'); return; }
+    if (!confirm(`Se van a subir a Cloudinary las fotos de ${pendientes.length} producto(s). Puede tardar unos minutos. ¿Continuar?`)) return;
+
+    const btn = document.getElementById('heavyPhotosBtn');
+    if (btn) btn.disabled = true;
+    const subidas = new Map(); // misma foto repetida = una sola subida
+    let ok = 0, fallas = 0;
+    try {
+        for (let i = 0; i < pendientes.length; i++) {
+            const p = pendientes[i];
+            if (btn) btn.textContent = `Optimizando ${i + 1} de ${pendientes.length}…`;
+            try {
+                const lista = Array.isArray(p.imagenes) && p.imagenes.length ? p.imagenes : [p.imagen];
+                const nuevas = [];
+                for (const img of lista) {
+                    if (!esFotoPesada(img)) { if (img) nuevas.push(img); continue; }
+                    if (!subidas.has(img)) subidas.set(img, await uploadImage(img));
+                    const url = subidas.get(img);
+                    if (!url) throw new Error('no se pudo subir una foto');
+                    nuevas.push(url);
+                }
+                if (!nuevas.length) throw new Error('producto sin fotos');
+                await db.collection('productos').doc(p.id).update({
+                    imagen: nuevas[0],
+                    imagenes: nuevas,
+                    updatedAt: new Date()
+                });
+                ok++;
+            } catch (e) {
+                console.error('❌ No se pudo optimizar', p.nombre, e);
+                fallas++;
+            }
+        }
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Optimizar fotos'; }
+    }
+    showToast(`Fotos optimizadas: ${ok} producto(s)${fallas ? `. Con error: ${fallas}` : ''}`, fallas ? 'error' : 'success');
+    await loadProducts();
 }
 
 function removeSlotImage(index) {
@@ -2330,6 +2458,7 @@ function setupEventListeners() {
 
     // ========== LOGIN ==========
     document.getElementById('googleLoginBtn')?.addEventListener('click', signInWithGoogle);
+    document.getElementById('heavyPhotosBtn')?.addEventListener('click', optimizarFotosGuardadas);
     
     // ========== NAVIGATION ==========
     document.querySelectorAll('.nav-item[data-section]').forEach(item => {
@@ -2443,13 +2572,7 @@ function setupEventListeners() {
             const idx = parseInt(e.target.dataset.index);
             const file = e.target.files[0];
             if (!file) return;
-            handleSlotImageSelect(idx, file);
-            const url = await uploadImage(file);
-            if (url) {
-                productFormData.imagenes[idx] = url;
-                updatePreview();
-                showToast('Imagen subida', 'success');
-            }
+            await subirFotoASlot(idx, file);
         });
     });
 
@@ -2467,13 +2590,7 @@ function setupEventListeners() {
             const idx = parseInt(dz.dataset.index);
             const file = e.dataTransfer.files[0];
             if (file && file.type.startsWith('image/')) {
-                handleSlotImageSelect(idx, file);
-                const url = await uploadImage(file);
-                if (url) {
-                    productFormData.imagenes[idx] = url;
-                    updatePreview();
-                    showToast('Imagen subida', 'success');
-                }
+                await subirFotoASlot(idx, file);
             }
         });
     });
