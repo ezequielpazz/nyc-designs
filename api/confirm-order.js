@@ -22,6 +22,14 @@ const { processCheckoutOrder, orderExistsForPayment } = require('./webhook');
 const client = new mercadopago.MercadoPagoConfig({ accessToken: process.env.MP_ACCESS_TOKEN });
 const payment = new mercadopago.Payment(client);
 
+/** ¿MercadoPago respondió que ese pago no existe (404)? */
+function isPaymentNotFound(err) {
+  const status = Number(err?.status ?? err?.statusCode ?? err?.cause?.status ?? err?.response?.status);
+  if (status === 404) return true;
+  const msg = `${err?.message || ''} ${err?.error || ''} ${JSON.stringify(err?.cause || '')}`.toLowerCase();
+  return /not[ _]?found|no encontrad/.test(msg);
+}
+
 const ALLOWED_ORIGINS = [
   'https://nycdesigns.com.ar',
   'https://www.nycdesigns.com.ar',
@@ -43,6 +51,10 @@ module.exports = async (req, res) => {
     const body = req.body || {};
     const externalRef = String(body.external_reference || '').trim();
     const paymentId = String(body.payment_id || body.collection_id || '').trim();
+    // Los pagos de MercadoPago son siempre numéricos.
+    if (paymentId && !/^\d{5,20}$/.test(paymentId)) {
+      return res.status(400).json({ error: 'payment_id inválido' });
+    }
     const status = String(body.status || body.collection_status || '').trim();
 
     // Only act on approved payments that carry both keys.
@@ -71,6 +83,12 @@ module.exports = async (req, res) => {
     let paymentData = null;
     try {
       const pd = await payment.get({ id: paymentId });
+      // El pago tiene que ser el de ESTE checkout: mismo external_reference.
+      // Sin esto, un pago real y barato servía para confirmar otro carrito.
+      if (pd && pd.external_reference && pd.external_reference !== externalRef) {
+        console.error('confirm-order: el pago', paymentId, 'no corresponde a', externalRef);
+        return res.status(200).json({ ok: true, ignored: true, reason: 'payment_mismatch' });
+      }
       if (pd && (pd.status === 'approved' || pd.status_detail === 'accredited')) {
         paymentData = pd;
       } else if (pd && pd.status && pd.status !== 'approved') {
@@ -78,6 +96,12 @@ module.exports = async (req, res) => {
         return res.status(200).json({ ok: true, ignored: true, reason: `mp_${pd.status}` });
       }
     } catch (readErr) {
+      // "El pago no existe" NO es lo mismo que "MP no nos deja leerlo": con un
+      // payment_id inventado no se arma ningún pedido.
+      if (isPaymentNotFound(readErr)) {
+        console.error('confirm-order: payment_id inexistente:', paymentId);
+        return res.status(200).json({ ok: true, ignored: true, reason: 'payment_not_found' });
+      }
       console.error('confirm-order: payment.get blocked, using stored checkout:', readErr.message);
     }
 
